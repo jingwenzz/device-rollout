@@ -32,8 +32,13 @@ already in sync sends nothing and produces no second ack, a duplicate
 ack is not double counted, and a stale applied ack is logged without
 moving reported state.
 
-The staged rollout engine is not built yet; it arrives in a later
-step of the project plan.
+The staged rollout engine is in place. A rollout freezes its target
+version and device list in draft, then attempts one batch at a time:
+only the current batch gets the target as its desired version, each
+device in the batch is synced once, and the batch progress counts
+applied, failed and skipped (offline) separately before the overall
+progress sums them up. Failure threshold pausing and rollback are
+not built yet; they arrive in a later step of the project plan.
 
 ## Run the tests
 
@@ -48,7 +53,9 @@ offline behaviour, plus the platform side: config publishing and
 version links, registry behaviour, desired versus reported queries,
 derived status, and persistence across reopening the database, plus
 the sync loop: ack driven reported updates, duplicate sync and
-duplicate ack idempotency, stale ack handling, and failed status.
+duplicate ack idempotency, stale ack handling, and failed status,
+plus the rollout engine: batch planning by count and by percentage,
+one batch at a time assignment, and per batch and overall progress.
 
 ## Run the demos
 
@@ -56,6 +63,7 @@ duplicate ack idempotency, stale ack handling, and failed status.
 PYTHONPATH=src python3 examples/demo_device.py
 PYTHONPATH=src python3 examples/demo_platform.py
 PYTHONPATH=src python3 examples/demo_sync.py
+PYTHONPATH=src python3 examples/demo_rollout.py
 ```
 
 The device demo walks one healthy device and one device that is set
@@ -71,3 +79,8 @@ The sync demo closes that gap for three devices set to desired v2:
 one applies, one fails and stays on v1 with a failed status, and one
 offline device is skipped. A duplicate sync produces no second ack,
 and clearing the failure lets a retry bring the failed device in sync.
+
+The rollout demo moves five devices to v2 in batches of two. It
+prints each batch result and the running progress, with one failing
+device and one offline device counted as failed and skipped rather
+than hidden.
