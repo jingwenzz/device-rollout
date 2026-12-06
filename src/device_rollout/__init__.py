@@ -3,7 +3,13 @@
 from .device import SimulatedDevice
 from .messages import Ack, DesiredAssignment, Heartbeat
 from .platform import AckRecord, ConfigVersion, DeviceRecord, Platform
-from .rollout import BatchProgress, Rollout, RolloutEngine, RolloutProgress
+from .rollout import (
+    BatchProgress,
+    RollbackProgress,
+    Rollout,
+    RolloutEngine,
+    RolloutProgress,
+)
 from .sync import SyncLoop
 
 __all__ = [
@@ -15,6 +21,7 @@ __all__ = [
     "DeviceRecord",
     "Heartbeat",
     "Platform",
+    "RollbackProgress",
     "Rollout",
     "RolloutEngine",
     "RolloutProgress",

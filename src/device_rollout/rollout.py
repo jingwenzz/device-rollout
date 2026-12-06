@@ -1,28 +1,38 @@
-"""The staged rollout engine: batches and per batch progress.
+"""The staged rollout engine: batches, pause and rollback.
 
 A rollout moves a chosen set of devices to one target version in
-batches instead of all at once. This module owns only the grouping
-and the bookkeeping:
+batches instead of all at once. This module owns the grouping, the
+bookkeeping and the safety stops:
 
 1. ``create_rollout`` freezes the target version, the ordered device
-   list and the batch plan, either a fixed count per batch or a
-   percentage of the fleet. The rollout starts in ``draft`` and no
-   device desired version is changed yet.
+   list, the batch plan and the failure threshold, either a fixed
+   count per batch or a percentage of the fleet. The rollout starts
+   in ``draft`` and no device desired version is changed yet.
 2. ``start`` moves the rollout to ``rolling``.
 3. ``run_next_batch`` handles exactly one batch: it sets the target
    as the desired version for that batch's devices only, then runs
    the existing sync loop once per device and records what came
    back. Devices in later batches keep their previous desired
    version until their own batch runs.
-4. When the last batch has been attempted the rollout moves to
-   ``completed``. Completed here means every batch was attempted,
-   not that every device succeeded: the per batch and overall
-   progress counts show applied, failed and skipped separately.
-
-There is deliberately no failure threshold pause and no rollback in
-this module. A failed device is counted in the progress and stays
-``failed`` on the platform; pausing on a failure rate and rolling
-back to the previous version are the next step.
+4. After each batch the failure rate of that batch is checked:
+   ``failed / (applied + failed)``, with offline devices counted as
+   skipped and never as failures. When the rate reaches the rollout
+   failure threshold the rollout moves to ``paused`` and no further
+   batch is assigned until ``resume`` is called. A rollout can also
+   be paused manually with ``pause``.
+5. ``rollback`` is a desired state change, not a special device
+   command. Every device that had been assigned the target version
+   gets its desired version set back to the rollout previous
+   version and is synced once through the normal loop, so devices
+   that applied the target apply the older config and ack it, and
+   devices that never left the previous version stay untouched in
+   reported state. The rollout then sits in the terminal
+   ``rolled_back`` state.
+6. When the last batch has been attempted without a pause the
+   rollout moves to ``completed``. Completed here means every batch
+   was attempted, not that every device succeeded: the per batch
+   and overall progress counts show applied, failed and skipped
+   separately.
 """
 
 from __future__ import annotations
@@ -33,6 +43,8 @@ from dataclasses import dataclass, field
 from .messages import Ack
 from .platform import Platform
 from .sync import SyncLoop
+
+DEFAULT_FAILURE_THRESHOLD = 0.5
 
 
 @dataclass(frozen=True)
@@ -46,6 +58,18 @@ class BatchProgress:
     failed: int
     skipped: int
     results: dict[str, str]
+
+    @property
+    def failure_rate(self) -> float:
+        """Failed share of the devices that answered, per the design.
+
+        Offline devices are skipped and stay out of both sides of
+        the fraction, so a batch where nobody answered has rate 0.
+        """
+        answered = self.applied + self.failed
+        if answered == 0:
+            return 0.0
+        return self.failed / answered
 
 
 @dataclass(frozen=True)
@@ -64,6 +88,18 @@ class RolloutProgress:
     remaining_devices: int
 
 
+@dataclass(frozen=True)
+class RollbackProgress:
+    """What happened when a rollout was rolled back."""
+
+    previous_version: int
+    attempted: int
+    applied: int
+    failed: int
+    skipped: int
+    results: dict[str, str]
+
+
 @dataclass
 class Rollout:
     """One rollout and its batch plan."""
@@ -73,12 +109,23 @@ class Rollout:
     previous_version: int | None
     device_ids: tuple[str, ...]
     batches: tuple[tuple[str, ...], ...]
+    failure_threshold: float = DEFAULT_FAILURE_THRESHOLD
     state: str = "draft"
     batch_results: list[BatchProgress] = field(default_factory=list)
+    rollback_result: RollbackProgress | None = None
 
     @property
     def next_batch_index(self) -> int:
         return len(self.batch_results)
+
+    @property
+    def assigned_device_ids(self) -> tuple[str, ...]:
+        """Devices already given the target desired version, in order."""
+        return tuple(
+            device_id
+            for batch in self.batch_results
+            for device_id in batch.device_ids
+        )
 
 
 class RolloutEngine:
@@ -97,6 +144,7 @@ class RolloutEngine:
         *,
         batch_size: int | None = None,
         batch_percent: float | None = None,
+        failure_threshold: float = DEFAULT_FAILURE_THRESHOLD,
     ) -> Rollout:
         """Plan a rollout in ``draft``; no desired version moves yet.
 
@@ -104,9 +152,13 @@ class RolloutEngine:
         device count, or ``batch_percent`` as a percentage of the
         device list (rounded up, so a partial batch still holds at
         least one device). Device order is preserved in the batches.
+        ``failure_threshold`` is the batch failure rate at which the
+        rollout pauses automatically; it must be in (0, 1].
         """
         if (batch_size is None) == (batch_percent is None):
             raise ValueError("give exactly one of batch_size or batch_percent")
+        if not 0 < failure_threshold <= 1:
+            raise ValueError("failure_threshold must be in (0, 1]")
         config = self._platform.get_config(target_version)
         ids = tuple(device_ids)
         if not ids:
@@ -134,6 +186,7 @@ class RolloutEngine:
             previous_version=config.previous_version,
             device_ids=ids,
             batches=batches,
+            failure_threshold=failure_threshold,
         )
         self._rollouts[rollout.rollout_id] = rollout
         return rollout
@@ -153,16 +206,42 @@ class RolloutEngine:
             raise ValueError(f"cannot start a rollout in state {rollout.state}")
         return rollout
 
+    def pause(self, rollout_id: str) -> Rollout:
+        """Pause a rolling rollout manually; no new batch is assigned."""
+        rollout = self.get_rollout(rollout_id)
+        if rollout.state != "rolling":
+            raise ValueError(f"cannot pause a rollout in state {rollout.state}")
+        rollout.state = "paused"
+        return rollout
+
+    def resume(self, rollout_id: str) -> Rollout:
+        """Resume a paused rollout.
+
+        Goes back to ``rolling`` when batches remain. When the pause
+        happened on the last batch there is nothing left to assign,
+        so the rollout moves straight to ``completed`` instead.
+        """
+        rollout = self.get_rollout(rollout_id)
+        if rollout.state != "paused":
+            raise ValueError(f"cannot resume a rollout in state {rollout.state}")
+        if rollout.next_batch_index >= len(rollout.batches):
+            rollout.state = "completed"
+        else:
+            rollout.state = "rolling"
+        return rollout
+
     def run_next_batch(self, rollout_id: str) -> BatchProgress | None:
         """Attempt the next batch, or return None when none remain.
 
         Starting implicitly if needed keeps the common path short:
         calling this on a draft rollout moves it to ``rolling``
         first. Only this batch's devices get the target as their
-        desired version, and each one is synced exactly once.
+        desired version, and each one is synced exactly once. A
+        paused rollout refuses to run a batch until it is resumed
+        or rolled back.
         """
         rollout = self.get_rollout(rollout_id)
-        if rollout.state == "completed":
+        if rollout.state in ("completed", "rolled_back"):
             return None
         if rollout.state == "draft":
             self.start(rollout_id)
@@ -197,14 +276,66 @@ class RolloutEngine:
             results=results,
         )
         rollout.batch_results.append(progress)
-        if rollout.next_batch_index >= len(rollout.batches):
+        if progress.failure_rate >= rollout.failure_threshold:
+            rollout.state = "paused"
+        elif rollout.next_batch_index >= len(rollout.batches):
             rollout.state = "completed"
         return progress
 
+    def rollback(self, rollout_id: str) -> RollbackProgress:
+        """Roll every assigned device back to the previous version.
+
+        Only a ``rolling`` or ``paused`` rollout can be rolled back,
+        and only when its target version has a previous version to
+        return to. Each assigned device gets the previous version as
+        its desired version and one sync through the normal loop;
+        the per device outcome is counted the same way as a batch:
+        applied, failed, or skipped (offline, or already reporting
+        the previous version so no apply was needed). The rollout
+        ends in ``rolled_back`` even when an individual device fails
+        or is skipped, because that device's status stays visible
+        on the platform for a later retry.
+        """
+        rollout = self.get_rollout(rollout_id)
+        if rollout.state not in ("rolling", "paused"):
+            raise ValueError(
+                f"cannot roll back a rollout in state {rollout.state}"
+            )
+        if rollout.previous_version is None:
+            raise ValueError("target version has no previous version to roll back to")
+        previous = rollout.previous_version
+        results: dict[str, str] = {}
+        applied = failed = skipped = 0
+        for device_id in rollout.assigned_device_ids:
+            self._platform.set_desired_version(device_id, previous)
+            ack: Ack | None = self._sync_loop.sync_device(device_id)
+            if ack is None:
+                results[device_id] = "skipped"
+                skipped += 1
+            elif ack.result == "applied":
+                results[device_id] = "applied"
+                applied += 1
+            else:
+                results[device_id] = "failed"
+                failed += 1
+        result = RollbackProgress(
+            previous_version=previous,
+            attempted=len(results),
+            applied=applied,
+            failed=failed,
+            skipped=skipped,
+            results=results,
+        )
+        rollout.rollback_result = result
+        rollout.state = "rolled_back"
+        return result
+
     def run_all(self, rollout_id: str) -> RolloutProgress:
-        """Attempt every remaining batch and return overall progress."""
-        while self.run_next_batch(rollout_id) is not None:
-            pass
+        """Attempt batches until none remain or the rollout pauses."""
+        rollout = self.get_rollout(rollout_id)
+        while rollout.state not in ("paused", "completed", "rolled_back"):
+            if self.run_next_batch(rollout_id) is None:
+                break
         return self.progress(rollout_id)
 
     def progress(self, rollout_id: str) -> RolloutProgress:
