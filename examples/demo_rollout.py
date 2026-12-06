@@ -7,8 +7,9 @@ Run from the repo root:
 Only the current batch gets the target as its desired version, so
 after batch one the remaining devices are still on v1. One device is
 set to fail v2 and one starts offline; both are counted in the batch
-progress instead of being hidden. Pausing on failures and rolling
-back are not part of this demo yet.
+progress instead of being hidden. This demo sets the failure
+threshold to 1.0 so the single failure does not pause it; pausing
+at the threshold and rolling back have their own demo.
 """
 
 import sys
@@ -37,7 +38,7 @@ def main() -> None:
         )
 
     engine = RolloutEngine(platform, SyncLoop(platform, devices))
-    rollout = engine.create_rollout(2, ids, batch_size=2)
+    rollout = engine.create_rollout(2, ids, batch_size=2, failure_threshold=1.0)
     print(f"Rollout {rollout.rollout_id}: target=v{rollout.target_version} "
           f"batches={[list(b) for b in rollout.batches]} state={rollout.state}")
 
