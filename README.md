@@ -37,8 +37,19 @@ version and device list in draft, then attempts one batch at a time:
 only the current batch gets the target as its desired version, each
 device in the batch is synced once, and the batch progress counts
 applied, failed and skipped (offline) separately before the overall
-progress sums them up. Failure threshold pausing and rollback are
-not built yet; they arrive in a later step of the project plan.
+progress sums them up.
+
+Failure threshold pausing and rollback are in place too. After each
+batch the engine compares the batch failure rate, failed divided by
+applied plus failed so offline devices never count as failures,
+against the rollout threshold. At or above the threshold the rollout
+pauses and assigns no further batch until it is resumed, and a
+rollout can also be paused manually. Rolling back sets the desired
+version of every already assigned device back to the previous
+version and syncs it through the normal loop, so a device that
+applied the target applies the older config and acks it, while a
+device that never left the previous version needs no apply at all.
+The rollout then ends in the rolled back state.
 
 ## Run the tests
 
@@ -55,7 +66,9 @@ derived status, and persistence across reopening the database, plus
 the sync loop: ack driven reported updates, duplicate sync and
 duplicate ack idempotency, stale ack handling, and failed status,
 plus the rollout engine: batch planning by count and by percentage,
-one batch at a time assignment, and per batch and overall progress.
+one batch at a time assignment, per batch and overall progress,
+failure rate pausing at the threshold, resume, and rollback to the
+previous version through the normal sync path.
 
 ## Run the demos
 
@@ -64,6 +77,7 @@ PYTHONPATH=src python3 examples/demo_device.py
 PYTHONPATH=src python3 examples/demo_platform.py
 PYTHONPATH=src python3 examples/demo_sync.py
 PYTHONPATH=src python3 examples/demo_rollout.py
+PYTHONPATH=src python3 examples/demo_pause_rollback.py
 ```
 
 The device demo walks one healthy device and one device that is set
@@ -84,3 +98,9 @@ The rollout demo moves five devices to v2 in batches of two. It
 prints each batch result and the running progress, with one failing
 device and one offline device counted as failed and skipped rather
 than hidden.
+
+The pause and rollback demo runs the same fleet shape with a
+failure threshold of 0.5. One failure in the first batch of two
+reaches the threshold, the rollout pauses before the second batch
+is assigned, and the rollback then returns the device that applied
+v2 to v1 through the same desired and ack path.
