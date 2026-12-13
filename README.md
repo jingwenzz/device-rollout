@@ -51,6 +51,17 @@ applied the target applies the older config and acks it, while a
 device that never left the previous version needs no apply at all.
 The rollout then ends in the rolled back state.
 
+Offline and reconnect catch up are in place too. A device that is
+offline when its batch runs is skipped and blocks nothing, and a
+rollout can complete while it stays behind with its desired version
+kept on the platform. On reconnect the device always sends a
+heartbeat first, so the platform stops deriving offline for it even
+when it was already in sync, and then it runs the normal sync path
+to the current desired version. Catch up is one jump to that latest
+version: versions published while the device was offline are not
+replayed, and if a rollback moved its desired version back while it
+was offline, reconnecting simply finds it in sync on the old version.
+
 ## Run the tests
 
 ```bash
@@ -68,7 +79,10 @@ duplicate ack idempotency, stale ack handling, and failed status,
 plus the rollout engine: batch planning by count and by percentage,
 one batch at a time assignment, per batch and overall progress,
 failure rate pausing at the threshold, resume, and rollback to the
-previous version through the normal sync path.
+previous version through the normal sync path, plus reconnect catch
+up: skipping offline devices, jumping straight to the latest desired
+version on reconnect, and staying on the old version after a
+rollback that happened while offline.
 
 ## Run the demos
 
@@ -78,6 +92,7 @@ PYTHONPATH=src python3 examples/demo_platform.py
 PYTHONPATH=src python3 examples/demo_sync.py
 PYTHONPATH=src python3 examples/demo_rollout.py
 PYTHONPATH=src python3 examples/demo_pause_rollback.py
+PYTHONPATH=src python3 examples/demo_reconnect.py
 ```
 
 The device demo walks one healthy device and one device that is set
@@ -104,3 +119,8 @@ failure threshold of 0.5. One failure in the first batch of two
 reaches the threshold, the rollout pauses before the second batch
 is assigned, and the rollback then returns the device that applied
 v2 to v1 through the same desired and ack path.
+
+The reconnect demo rolls three devices to v2 while one is offline,
+then publishes v3 as that device desired version while it is still
+offline. On reconnect the device heartbeats, jumps straight to v3
+in a single apply, and never applies the missed v2.
