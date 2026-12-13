@@ -64,7 +64,7 @@ def main() -> None:
     show(platform)
 
     print(f"\nTotal acks in the log: {len(platform.list_acks())} "
-          "(device-c offline, still pending a later step to catch up)")
+          "(device-c offline, still on v1 until it reconnects)")
     platform.close()
 
 
