@@ -13,6 +13,17 @@ for one device at a time:
 4. If the device answers with an ack, pass it to the platform, which
    is the only place reported state moves on an ack.
 
+Reconnect catch up is part of this loop. A device that was offline
+while its desired version moved is skipped at the time and blocks
+nothing. When it reconnects it sends a heartbeat, learns its current
+desired version from the platform record, and runs the same sync
+path as any other device. Because delivery always reads the current
+desired version instead of replaying queued assignments, a device
+that missed several versions jumps straight to the latest desired
+version and never applies the intermediate ones. If a rollback moved
+its desired version back while it was offline, the reconnected
+device simply finds desired equal to reported and does nothing.
+
 There is no batching, no failure threshold and no rollback here.
 Grouping devices into batches is the rollout engine, a later step.
 """
@@ -74,5 +85,38 @@ class SyncLoop:
         """Try once for every known device, in device id order."""
         return {
             device_id: self.sync_device(device_id)
+            for device_id in sorted(self._devices)
+        }
+
+    def reconnect(self, device_id: str) -> Ack | None:
+        """Bring one device back online and catch it up.
+
+        The device is marked online, then the normal sync path runs:
+        its heartbeat refreshes reported state and last seen, and if
+        its reported version is behind the current desired version it
+        applies that version and acks. Returns the ack from the apply
+        attempt, or None when no attempt was needed, for example when
+        a rollback already returned its desired version to the version
+        it still runs. Catch up is a single jump to the current
+        desired version; versions published while the device was
+        offline are not replayed one by one.
+        """
+        if device_id not in self._devices:
+            raise KeyError(f"unknown simulated device: {device_id}")
+        device = self._devices[device_id]
+        device.come_online()
+        # The reconnect heartbeat always reaches the platform, even
+        # when the device turns out to be in sync already: without it
+        # the platform would keep deriving offline from a stale or
+        # missing last seen time for a device that is in fact back.
+        heartbeat = device.heartbeat()
+        if heartbeat is not None:
+            self._platform.record_heartbeat(heartbeat)
+        return self.sync_device(device_id)
+
+    def reconnect_all(self) -> dict[str, Ack | None]:
+        """Reconnect every known device, in device id order."""
+        return {
+            device_id: self.reconnect(device_id)
             for device_id in sorted(self._devices)
         }
