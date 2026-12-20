@@ -62,6 +62,12 @@ version: versions published while the device was offline are not
 replayed, and if a rollback moved its desired version back while it
 was offline, reconnecting simply finds it in sync on the old version.
 
+That completes the v1 scope in `docs/design.md`: simulated devices,
+a platform that keeps desired and reported apart, an idempotent
+sync loop, staged rollouts with failure threshold pausing and
+rollback, and offline catch up, all covered by the test suite and
+walked end to end by the full fleet demo below.
+
 ## Run the tests
 
 ```bash
@@ -82,7 +88,9 @@ failure rate pausing at the threshold, resume, and rollback to the
 previous version through the normal sync path, plus reconnect catch
 up: skipping offline devices, jumping straight to the latest desired
 version on reconnect, and staying on the old version after a
-rollback that happened while offline.
+rollback that happened while offline, plus a subprocess test that
+runs the full fleet demo and checks its pause, retry and completion
+output.
 
 ## Run the demos
 
@@ -93,6 +101,7 @@ PYTHONPATH=src python3 examples/demo_sync.py
 PYTHONPATH=src python3 examples/demo_rollout.py
 PYTHONPATH=src python3 examples/demo_pause_rollback.py
 PYTHONPATH=src python3 examples/demo_reconnect.py
+PYTHONPATH=src python3 examples/demo_full.py
 ```
 
 The device demo walks one healthy device and one device that is set
@@ -124,3 +133,13 @@ The reconnect demo rolls three devices to v2 while one is offline,
 then publishes v3 as that device desired version while it is still
 offline. On reconnect the device heartbeats, jumps straight to v3
 in a single apply, and never applies the missed v2.
+
+The full fleet demo is the end to end run: twenty devices move
+from v1 to v2 in batches of four. Two injected failures in the
+second batch reach the failure threshold and pause the rollout
+with twelve devices remaining. The operator clears the failures,
+retries the two failed devices through the normal sync loop,
+resumes, and the remaining batches complete, ending with all
+twenty devices in sync on v2. The batch log keeps the two original
+failures on record, so the demo prints the final device table as
+the authoritative end state.
